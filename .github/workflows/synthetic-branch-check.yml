@@ -1,0 +1,54 @@
+name: Synthetic branch check
+on:
+  pull_request:
+    branches: [qualify-20261219]
+    paths-ignore: [no-check.txt]
+    types: [opened, synchronize]
+permissions: {}
+
+jobs:
+  specimen:
+    name: f02-specimen
+    if: >-
+      github.repository_id == '1502976039' &&
+      github.event.pull_request.head.repo.id == 1502976039 &&
+      github.actor_id == '15080672' &&
+      github.base_ref == 'qualify-20261219' &&
+      startsWith(github.head_ref, 'f02/') &&
+      contains(fromJSON('["f02/allow","f02/behind","f02/skip","f02/fail","f02/cancel","f02/repair"]'), github.head_ref) &&
+      github.head_ref != 'f02/skip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Intentional failure
+        if: github.head_ref == 'f02/fail'
+        run: exit 1
+      - name: Hold a synthetic job for a single cancellation
+        if: github.head_ref == 'f02/cancel'
+        run: sleep 135 && exit 1
+      - name: Synthetic pass
+        run: echo 'No checkout or external input.'
+
+  verdict:
+    name: f02-verdict
+    needs: [specimen]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require explicit success
+        env:
+          RESULT: ${{ needs.specimen.result }}
+          IN_SCOPE: >-
+            ${{ github.repository_id == '1502976039' &&
+            github.event.pull_request.head.repo.id == 1502976039 &&
+            github.actor_id == '15080672' &&
+            github.base_ref == 'qualify-20261219' &&
+            startsWith(github.head_ref, 'f02/') &&
+            contains(fromJSON('["f02/allow","f02/behind","f02/skip","f02/fail","f02/cancel","f02/repair"]'), github.head_ref) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Dependent job: %s\n' "$RESULT"
+          test "$IN_SCOPE" = true
+          test "$RESULT" = success
