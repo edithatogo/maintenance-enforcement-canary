@@ -1,0 +1,100 @@
+name: Isolated F02 check states
+on:
+  push:
+    branches: [f02-sender-20261219]
+    paths: [f02-marker.txt]
+permissions: {}
+
+jobs:
+  signal:
+    name: f02-emit-synthetic
+    if: >-
+      github.repository_id == '1502976039' &&
+      github.repository_owner_id == '15080672' &&
+      github.actor_id == '15080672' &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/f02-sender-20261219' &&
+      !github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: write
+    outputs:
+      observed: ${{ steps.fixture.outputs.observed }}
+    steps:
+      - name: Queue then finish a synthetic check as neutral
+        id: fixture
+        env:
+          CHECK_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import http.client
+          import json
+          import os
+          import re
+          import time
+
+          repo = 'edithatogo/maintenance-enforcement-canary'
+          ref = 'refs/heads/f02-sender-20261219'
+          sha = os.environ['GITHUB_SHA']
+          expected = {
+              'GITHUB_REPOSITORY': repo, 'GITHUB_REPOSITORY_ID': '1502976039',
+              'GITHUB_REPOSITORY_OWNER_ID': '15080672', 'GITHUB_ACTOR_ID': '15080672',
+              'GITHUB_REF': ref, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_EVENT_NAME': 'push',
+              'GITHUB_WORKFLOW_SHA': sha, 'GITHUB_SERVER_URL': 'https://github.com',
+          }
+          if not all(os.environ.get(k) == v for k, v in expected.items()) or not re.fullmatch('[0-9a-f]{40}', sha):
+              raise SystemExit('Out of scope')
+          name = 'f02-synthetic-signal'
+          external = 'f02:' + os.environ['GITHUB_RUN_ID'] + ':1'
+
+          def send(method, suffix, payload, code):
+              conn = http.client.HTTPSConnection('api.github.com', timeout=15)
+              try:
+                  conn.request(method, '/repos/' + repo + '/check-runs' + suffix,
+                               json.dumps(payload).encode(), {
+                                   'Authorization': 'Bearer ' + os.environ['CHECK_TOKEN'],
+                                   'Content-Type': 'application/json', 'User-Agent': 'f02-synthetic',
+                               })
+                  r = conn.getresponse()
+                  if r.status != code:
+                      raise SystemExit('Check request status: ' + str(r.status))
+                  data = json.loads(r.read(131072))
+                  if (data['name'] != name or data['head_sha'] != sha or data['app']['id'] != 15368
+                          or data['external_id'] != external or type(data['id']) is not int or data['id'] <= 0):
+                      raise SystemExit('Check binding failed')
+                  return data
+              finally:
+                  conn.close()
+
+          item = send('POST', '', dict(name=name, head_sha=sha, external_id=external, status='queued'), 201)
+          check_id = item['id']
+          print('Synthetic check', check_id, 'created. Bounded window for the queued rule decision.', flush=True)
+          if item['status'] == 'queued' and item['conclusion'] is None:
+              time.sleep(105)
+          result = send('PATCH', '/' + str(check_id), dict(status='completed', conclusion='neutral'), 200)
+          if (result['id'] != check_id or result['status'] != 'completed' or result['conclusion'] != 'neutral'
+                  or item['status'] != 'queued' or item['conclusion'] is not None):
+              raise SystemExit('Unexpected synthetic check state')
+          print('Observed queued then neutral for the same check.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('observed=' + result['conclusion'], file=output)
+          PY
+
+  verdict:
+    name: f02-only-success
+    needs: [signal]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Reject anything other than explicit success
+        env:
+          JOB_RESULT: ${{ needs.signal.result }}
+          CHECK_RESULT: ${{ needs.signal.outputs.observed }}
+        shell: bash
+        run: |
+          set -eu
+          test "$JOB_RESULT" = success
+          test "$CHECK_RESULT" = success
